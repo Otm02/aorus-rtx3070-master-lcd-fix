@@ -1,0 +1,9 @@
+# Whitelist: only publish our own code. Gigabyte binaries/firmware stay local.
+*
+!.gitignore
+!README.md
+!LICENSE
+!lcd_rescue.py
+!patch_firmware.py
+!recovery/
+!recovery/recover_lcd.py
