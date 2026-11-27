@@ -89,18 +89,21 @@ def check_files() -> None:
 
 
 def probe(lcd, seconds: float = 4.0) -> tuple[int, int]:
-    """Poll 0xDE for `seconds`. A healthy MCU answers every time; a boot-looping one NACKs."""
+    """
+    Check both responsiveness and watchdog stability across a >2.3 s silence gap.
+    Note: polling I2C every 80 ms feeds the MCU's watchdog inside I2C1_IRQHandler
+    (0x5018) and hides a hung main() loop! Always include a 2.35 s silence check.
+    """
     from lcd_rescue import MAGIC
     req = lcd._build_req([0xDE, *MAGIC])
     buf = (ctypes.c_ubyte * 16)()
     ok = fail = 0
-    t0 = time.perf_counter()
-    while time.perf_counter() - t0 < seconds:
+    for gap in (0.15, 2.35, 0.50, 2.35):
+        time.sleep(gap)
         if lcd.dll.GvReadI2C(lcd.adapter, ctypes.byref(req), buf, 4) == 0:
             ok += 1
         else:
             fail += 1
-        time.sleep(0.08)
     return ok, fail
 
 
@@ -117,64 +120,63 @@ def _iap_req(speed: int):
 def _read_iap_ack(lcd) -> bool:
     from lcd_rescue import GVDISP_I2C_REGADDR
     buf = (ctypes.c_ubyte * 16)()
-    for dsize in (0, 4):
-        r = GVDISP_I2C_REGADDR()
-        r.addr, r.regUsed, r.dsize, r.speed, r.port = 0xC2, 0, dsize, 100, 1
-        for k in range(4):
-            buf[k] = 0
-        lcd.dll.GvReadI2C(lcd.adapter, ctypes.byref(r), buf, 4)
-        if bytes(buf[:4]) == IAP_ACK:
-            return True
-    return False
+    r = GVDISP_I2C_REGADDR()
+    r.addr, r.regUsed, r.dsize, r.speed, r.port = 0xC2, 0, 0, 100, 1
+    for k in range(4):
+        buf[k] = 0
+    lcd.dll.GvReadI2C(lcd.adapter, ctypes.byref(r), buf, 4)
+    return bytes(buf[:4]) == IAP_ACK
 
 
-def enter_iap_running(lcd) -> bool:
-    """MCU is running normally: ask the application firmware to jump to the bootloader."""
-    for speed in (100, 200):
-        for _ in range(3):
-            if lcd.dll.GvWriteI2C(lcd.adapter, ctypes.byref(_iap_req(speed))) == 0:
-                time.sleep(0.05)
-                if _read_iap_ack(lcd):
-                    return True
-            time.sleep(0.5)
-    return False
-
-
-def enter_iap_boot_edge(lcd, rounds: int = 8) -> bool:
-    """MCU is boot-looping: sync to the reset NACK window and hammer the IAP packet."""
+def enter_iap_wdt_window(lcd, rounds: int = 12) -> bool:
+    """
+    Universal IAP entry (verified on GV-N3070AORUS M-8GD rev 1.0):
+      1. Try direct IAP_PKT entry in case main() is healthy and [0x200002CC] == 0.
+      2. Sync to a live 0xDE ACK (which resets the ~2.1s WDT timer, or arm 0x1c7e WDT
+         via IAP_PKT if main() is healthy), stay silent until t=2.405s (inside LCD_Init's
+         NACK window), then tight-hammer IAP_PKT at 200/400 kHz across the NACK -> ACK
+         boot edge (~2.438s) and verify 01 5A FE A5 via pure dsize=0 SLA+R.
+    """
     from lcd_rescue import MAGIC
     req_de = lcd._build_req([0xDE, *MAGIC])
     buf = (ctypes.c_ubyte * 16)()
+
+    r_init = _iap_req(100)
+    if lcd.dll.GvWriteI2C(lcd.adapter, ctypes.byref(r_init)) == 0:
+        time.sleep(0.02)
+        if _read_iap_ack(lcd):
+            log("  bootloader entered directly at 100 kHz")
+            time.sleep(0.20)
+            return True
+
     for n in range(rounds):
-        speed = (200, 100, 400)[n % 3]
-        saw_ack = in_nack = False
-        t0 = time.perf_counter()
-        while time.perf_counter() - t0 < 4.0:
-            rc = lcd.dll.GvReadI2C(lcd.adapter, ctypes.byref(req_de), buf, 4)
-            if rc == 0:
-                saw_ack = True
-            elif saw_ack:
-                in_nack = True
-                break
-            time.sleep(0.02)
-        if not in_nack:
-            log(f"  round {n + 1}: no reset edge seen")
-            continue
-        t_nack = time.perf_counter()
-        time.sleep(0.35)
+        speed = 200 if n % 3 != 2 else 400
         r_iap = _iap_req(speed)
-        acked = False
-        while time.perf_counter() - t_nack < 0.75:
-            if lcd.dll.GvWriteI2C(lcd.adapter, ctypes.byref(r_iap)) == 0:
+
+        while lcd.dll.GvReadI2C(lcd.adapter, ctypes.byref(req_de), buf, 4) != 0:
+            time.sleep(0.05)
+        # Arm 0x1c7e WDT in case main() is healthy (harmless no-op if main() is already hung)
+        lcd.dll.GvWriteI2C(lcd.adapter, ctypes.byref(r_init))
+        t0 = time.perf_counter()
+
+        time.sleep(2.405)
+        saw_nack = acked = False
+        while time.perf_counter() - t0 < 2.55:
+            if lcd.dll.GvWriteI2C(lcd.adapter, ctypes.byref(r_iap)) != 0:
+                saw_nack = True
+            elif saw_nack:
                 acked = True
                 break
+
         if acked:
             time.sleep(0.01)
             if _read_iap_ack(lcd):
-                log(f"  round {n + 1}: bootloader entered at {speed} kHz")
+                log(f"  round {n + 1}: bootloader entered on post-WDT edge at {speed} kHz")
+                time.sleep(0.20)
                 return True
-        log(f"  round {n + 1}: missed window at {speed} kHz, retrying")
-        time.sleep(2.2)
+
+        log(f"  round {n + 1}: missed post-WDT window at {speed} kHz, retrying...")
+        time.sleep(0.35)
     return False
 
 
@@ -235,8 +237,8 @@ def apply_mode(mode: str) -> int:
 # --------------------------------------------------------------------------- main
 def main() -> int:
     ap = argparse.ArgumentParser(description="Recover the AORUS RTX 3070 Edge View LCD.")
-    ap.add_argument("--mode", choices=["chibi", "black", "off"], default="chibi",
-                    help="Display mode to save after recovery (default: chibi)")
+    ap.add_argument("--mode", choices=["black", "off", "chibi"], default="black",
+                    help="Display mode to save after recovery (default: black)")
     ap.add_argument("--force-reflash", action="store_true",
                     help="Re-flash the fixed firmware even if the MCU looks healthy")
     ap.add_argument("--skip-card-check", action="store_true", help=argparse.SUPPRESS)
@@ -252,24 +254,27 @@ def main() -> int:
     from lcd_rescue import AorusLcdController
     lcd = AorusLcdController()
 
-    log("Checking LCD controller health (4 s)...")
+    log("Checking LCD controller health (~5.5 s, including watchdog silence test)...")
     ok, fail = probe(lcd)
     log(f"  replies ok={ok}, failed={fail}")
 
-    if fail == 0 and ok > 0 and not args.force_reflash:
+    if not args.force_reflash and ok == 4 and fail == 0:
         log("Controller is healthy (no boot loop). Resetting display mode only.")
         return apply_mode(args.mode)
 
     if ok == 0:
-        sys.exit("No response at all from the LCD controller. Check that the GPU driver is loaded,\n"
+        log("0xC2 is silent (MCU may already be in IAP bootloader @ 0x46). Attempting direct flash...")
+        rc = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--_flash-only",
+                             "--skip-card-check"]).returncode
+        if rc == 0:
+            log(f"Flash complete. Saving safe display mode '{args.mode}'...")
+            time.sleep(1.0)
+            return apply_mode(args.mode)
+        sys.exit("No response from AP (0xC2) or IAP (0x46). Check that the GPU driver is loaded,\n"
                  "close Gigabyte Control Center / RGB Fusion, and try again (run as Administrator).")
 
-    if fail == 0:
-        log("Forced re-flash: asking running firmware to enter the bootloader...")
-        entered = enter_iap_running(lcd) or enter_iap_boot_edge(lcd)
-    else:
-        log("Boot loop detected. Catching the post-reset window to enter the bootloader...")
-        entered = enter_iap_boot_edge(lcd)
+    log("Entering HT32 IAP bootloader via post-watchdog window...")
+    entered = enter_iap_wdt_window(lcd)
 
     if not entered:
         sys.exit("Could not enter the bootloader. Close all GPU/RGB tools, reboot, and run again.")

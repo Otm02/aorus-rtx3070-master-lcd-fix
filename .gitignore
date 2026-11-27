@@ -5,5 +5,6 @@
 !LICENSE
 !lcd_rescue.py
 !patch_firmware.py
+!patch_gcc.py
 !recovery/
 !recovery/recover_lcd.py
